@@ -1135,7 +1135,15 @@ impl Server {
 
     fn remove_client_socket(&mut self, fd: RawFd) -> ClientResult<()> {
         self.registry.remove(fd)?;
-        self.epoll_handle.remove(fd).map_err(ClientError::Poll)?;
+        match self.epoll_handle.remove(fd) {
+            Ok(_) => {}
+            Err(sys::Error::Libc(ref errno))
+                if errno.matches(&[libc::EBADF, libc::ENOENT, libc::EPERM]) =>
+            {
+                warn!("Ignoring {errno} while removing client socket {fd} from epoll");
+            }
+            Err(err) => return Err(ClientError::Poll(err)),
+        }
         self.client_sockets.remove(
             self.client_sockets
                 .iter()
@@ -1143,7 +1151,14 @@ impl Server {
                 .ok_or_else(|| ClientError::InvalidClientSocketFd(fd))?,
         );
 
-        sys::close(fd).map(|_| ()).map_err(|err| ClientError::Close(fd, err))
+        match sys::close(fd) {
+            Ok(_) => Ok(()),
+            Err(sys::Error::Libc(ref errno)) if errno.is(libc::EBADF) => {
+                warn!("Ignoring EBADF while closing client socket {fd}");
+                Ok(())
+            }
+            Err(err) => Err(ClientError::Close(fd, err)),
+        }
     }
 
     /// Execute the main server loop until the server receives a SIGTERM or
