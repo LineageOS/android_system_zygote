@@ -43,28 +43,6 @@ rust_defaults {
         "libzygote_core",
         "libzygote_sys",
     ],
-    target: {
-        android: {
-            features: [
-                "android-native",
-            ],
-            shared_libs: [
-                "libprocessgroup",
-                "libseccomp_policy",
-                "libselinux",
-            ],
-            rustlibs: [
-                "libnative_activity_thread",
-                "libprocessgroup_rust",
-                "libstatslog_native_zygote_rust",
-            ],
-        },
-        host: {
-            features: [
-                "libapp",
-            ],
-        },
-    },
 }
 
 rust_library {
@@ -96,7 +74,9 @@ rust_library {
 
 rust_defaults {
     name: "zygote_executable_defaults",
-    defaults: ["zygote_defaults"],
+    defaults: [
+        "zygote_defaults",
+    ],
     host_supported: true,
     rustlibs: [
         "libanyhow",
@@ -104,6 +84,7 @@ rust_defaults {
         "liblog_rust",
         "libtracing",
         "libzygote_core",
+        "libzygote_messages",
     ],
     // Enable ASYNC MTE in the zygote, in order to allow apps to use MTE. We use
     // ASYNC because we don't expect the pre-fork zygote to have substantial
@@ -121,12 +102,32 @@ rust_binary {
         "src/bin/zygote.rs",
     ],
     rustlibs: [
+        "libtracing_subscriber",
         "libzygote",
         "libzygote_sys",
     ],
-    init_rc: [
-        "zygote_next.rc",
-    ],
+    target: {
+        android: {
+            required: [
+                "libzygote_species_android_native",
+                "zygote_cli",
+            ],
+            rustlibs: [
+                "libatrace_rust",
+                "libatrace_tracing_subscriber",
+            ],
+        },
+        android32: {
+            init_rc: [
+                "zygote_next32.rc",
+            ],
+        },
+        android64: {
+            init_rc: [
+                "zygote_next64.rc",
+            ],
+        },
+    },
 }
 
 rust_binary {
@@ -138,7 +139,6 @@ rust_binary {
     rustlibs: [
         "libflatbuffers",
         "liblibc",
-        "libzygote_messages",
         "libzygote_sys",
     ],
 }
@@ -154,7 +154,28 @@ rust_binary {
         "libflatbuffers",
         "liblibc",
         "libzygote",
+    ],
+    target: {
+        android: {
+            required: [
+                "libzygote_species_android_native",
+            ],
+        },
+    },
+}
+
+//
+// Species default libraries
+//
+
+rust_defaults {
+    name: "zygote_species_default_libraries",
+    rustlibs: [
+        "liblog_rust",
+        "libzygote",
+        "libzygote_core",
         "libzygote_messages",
+        "libzygote_sys",
     ],
 }
 
@@ -170,12 +191,12 @@ rust_test_host {
         "libzygote_messages_test",
     ],
     features: [
-        "mock",
         "test",
     ],
-    test_options: {
-        unit_test: false,
-    },
+    data_libs: [
+        "libzygote_species_mock",
+    ],
+    test_suites: ["general-tests"],
 }
 
 rust_test_host {
@@ -189,7 +210,38 @@ rust_test_host {
         "librustix",
         "liblibc",
         "liblibtest_mimic",
+        "libzygote_core",
         "libzygote_sys",
         "libzygote_test",
     ],
+    data_libs: [
+        "libzygote_species_mock",
+    ],
+    test_suites: ["general-tests"],
+}
+
+rust_test_host {
+    name: "zygote_next_integration_test_server",
+    defaults: ["zygote_defaults"],
+    srcs: [
+        "tests/server.rs",
+    ],
+    rustlibs: [
+        "libanyhow",
+        "liblibc",
+        "libtempfile",
+        "libzygote_core",
+        "libzygote_sys",
+        "libzygote_test",
+    ],
+    data_bins: [
+        "zygote_next",
+        "zygote_cli",
+        "zygote_launch",
+    ],
+    data_libs: [
+        "libmemmark",
+        "libzygote_species_libapp",
+    ],
+    test_suites: ["general-tests"],
 }

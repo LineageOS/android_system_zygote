@@ -38,29 +38,11 @@ rust_defaults {
                 "libatrace_tracing_subscriber",
             ],
         },
-        host: {
-            rustlibs: [
-                "libtracing_subscriber",
-            ],
-        },
-    },
-    product_variables: {
-        eng: {
-            flags: [
-                "-C debug-assertions",
-            ],
-        },
     },
 }
 
 rust_library {
     name: "libzygote_core",
-    crate_name: "zygote_core",
-    defaults: ["libzygote_core_defaults"],
-}
-
-rust_library {
-    name: "libzygote_core_test",
     crate_name: "zygote_core",
     defaults: ["libzygote_core_defaults"],
 }
@@ -72,7 +54,5 @@ rust_library {
 rust_test_host {
     name: "zygote_core_unit_tests",
     defaults: ["libzygote_core_defaults"],
-    rustlibs: [
-        "libzygote_core_test",
-    ],
+    test_suites: ["general-tests"],
 }

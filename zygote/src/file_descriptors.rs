@@ -24,7 +24,6 @@
 
 use core::{ffi::c_int, fmt};
 use std::{
-    cmp::Ordering,
     convert::TryFrom,
     ffi::{CStr, CString, FromBytesWithNulError},
     os::fd::RawFd,
@@ -36,12 +35,21 @@ use log::info;
 use thiserror::Error;
 use zerocopy::IntoBytes;
 
-use crate::species::SpeciesRef;
+use crate::species::SpeciesPtr;
 use zygote_sys::{
-    self as sys,
-    procfs::{debug_assert_single_threaded, get_proc_fd_link_info, ProcFdIterator, ProcFsError},
-    AsCStr, CStringBuffer, BUFFER_SIZE_STRINGS,
+    self as sys, AsCStr, BUFFER_SIZE_DEFAULT,
+    procfs::{ProcFdIterator, ProcFsError, get_proc_fd_link_info},
+    zeroed,
 };
+
+/// The context in which file descriptors are being registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Context {
+    /// Initial registration of file descriptors when the server starts.
+    ServerNew,
+    /// Registration of newly opened file descriptors after subspecies speciation (preload).
+    PostSpeciation,
+}
 
 const DYNAMIC_ALLOW_LIST_SIZE: usize = 64;
 const REGISTRY_SIZE: usize = 128;
@@ -70,8 +78,8 @@ static ALLOWED_PEER_SOCKET_PATHS: &[&str] = &[];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SocketAddress {
-    Path(ArrayString<{ sys::BUFFER_SIZE_STRINGS }>),
-    Abstract(ArrayString<{ sys::BUFFER_SIZE_STRINGS }>),
+    Path(ArrayString<{ sys::BUFFER_SIZE_DEFAULT }>),
+    Abstract(ArrayString<{ sys::BUFFER_SIZE_DEFAULT }>),
 }
 
 impl fmt::Display for SocketAddress {
@@ -148,7 +156,7 @@ enum FileDescriptorInfo {
     File {
         dev: u64,
         inode: u64,
-        path: CStringBuffer,
+        path: zeroed::Buffer,
         fd_flags: c_int,
         /// Flags set via the [`libc::open`] function
         fs_flags_open: c_int,
@@ -301,7 +309,7 @@ impl FileDescriptorInfo {
                 // paths.
                 ArrayString::from(std::str::from_utf8(text)?).map_err(|_| {
                     FileDescriptorInfoError::NameBufferTooSmall {
-                        buffer_size: BUFFER_SIZE_STRINGS,
+                        buffer_size: BUFFER_SIZE_DEFAULT,
                         name_size: text.len(),
                     }
                 })?,
@@ -311,7 +319,7 @@ impl FileDescriptorInfo {
                 // from_bytes_with_nul() to truncated that here.
                 ArrayString::from(CStr::from_bytes_with_nul(text)?.to_str()?).map_err(|_| {
                     FileDescriptorInfoError::NameBufferTooSmall {
-                        buffer_size: BUFFER_SIZE_STRINGS,
+                        buffer_size: BUFFER_SIZE_DEFAULT,
                         name_size: text.len(),
                     }
                 })?,
@@ -483,25 +491,36 @@ impl FileDescriptorEntryError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EntryState {
+    Registered,
+    Executed,
+    ClosedExternally,
+}
+
 #[derive(Debug)]
 struct FileDescriptorEntry {
     fd: RawFd,
     info: FileDescriptorInfo,
     action: Action,
-    executed: bool,
+    state: EntryState,
 }
 
 impl FileDescriptorEntry {
     /// Create a new file descriptor registry entry
     fn new(fd: RawFd, info: FileDescriptorInfo, action: Action) -> Self {
-        Self { fd, info, action, executed: false }
+        Self { fd, info, action, state: EntryState::Registered }
     }
 
     /// Check to see if the file descriptor has been closed
     fn closed(&self) -> bool {
-        match self.action {
-            Action::Close | Action::CloseUnlessSpawnSubspecies => self.executed,
-            Action::DupeNull | Action::Ignore | Action::Reopen => false,
+        match self.state {
+            EntryState::Registered => false,
+            EntryState::Executed => match self.action {
+                Action::Close | Action::CloseUnlessSpawnSubspecies => true,
+                Action::DupeNull | Action::Ignore | Action::Reopen => false,
+            },
+            EntryState::ClosedExternally => true,
         }
     }
 
@@ -515,26 +534,26 @@ impl FileDescriptorEntry {
         dev_null_fd: RawFd,
         fork_type: ForkType,
     ) -> Result<bool, FileDescriptorEntryError> {
-        if !self.executed {
+        if self.state == EntryState::Registered {
             match self.action {
                 Action::Close => {
                     sys::close(self.fd)
                         .map_err(|error| FileDescriptorEntryError::close_failed(self.fd, error))?;
-                    self.executed = true;
+                    self.state = EntryState::Executed;
                 }
                 Action::CloseUnlessSpawnSubspecies => {
                     if matches!(fork_type, ForkType::Application) {
                         sys::close(self.fd).map_err(|error| {
                             FileDescriptorEntryError::close_failed(self.fd, error)
                         })?;
-                        self.executed = true;
+                        self.state = EntryState::Executed;
                     }
                 }
                 Action::DupeNull => {
                     sys::dup3(dev_null_fd, self.fd, libc::O_CLOEXEC).map_err(|error| {
                         FileDescriptorEntryError::dup_null_failed(self.fd, error)
                     })?;
-                    self.executed = true;
+                    self.state = EntryState::Executed;
                 }
                 Action::Ignore => {
                     // Nothing to see here
@@ -591,7 +610,7 @@ impl FileDescriptorEntry {
                         sys::close(new_fd).map_err(|error| {
                             FileDescriptorEntryError::close_failed(self.fd, error)
                         })?;
-                        self.executed = true;
+                        self.state = EntryState::Executed;
                     }
                     _ => {
                         // The FileDescriptorRegistry::register() function
@@ -602,7 +621,7 @@ impl FileDescriptorEntry {
                 },
             }
         }
-        Ok(self.executed)
+        Ok(self.state == EntryState::Executed)
     }
 
     /// Close the file descriptor if it is registered with `DupeNull`, `Close`,
@@ -763,7 +782,7 @@ impl From<ProcFsError> for AuditError {
 // TODO: Either arena-allocate the strings or switch to using ArrayString
 #[derive(Debug)]
 pub struct FileDescriptorRegistry {
-    species: SpeciesRef,
+    species: SpeciesPtr,
     data: ArrayVec<FileDescriptorEntry, REGISTRY_SIZE>,
     allowed_file_paths: ArrayVec<String, DYNAMIC_ALLOW_LIST_SIZE>,
     allowed_socket_names: ArrayVec<String, DYNAMIC_ALLOW_LIST_SIZE>,
@@ -775,7 +794,7 @@ pub struct FileDescriptorRegistry {
 impl FileDescriptorRegistry {
     /// Construct a new registry for a given species.  The Species reference
     /// is used to query for species specific allowed files and sockets.
-    pub fn new(species: SpeciesRef) -> FdRegistryResult<Self> {
+    pub fn new(species: SpeciesPtr) -> FdRegistryResult<Self> {
         let mut registry = Self {
             species,
             data: ArrayVec::new(),
@@ -803,14 +822,14 @@ impl FileDescriptorRegistry {
         info!("Resetting FileDescriptorRegistry for subspecies");
 
         // Register FDs opened by the app's preload routine.
-        self.register_new()?;
+        self.register_new(Context::PostSpeciation)?;
         self.audit().map_err(FdRegistryError::AuditFailure)
     }
 
     /// Queries the Zygote and species abstract socket allow lists
-    fn bound_abstract_socket_is_allowed(&self, name: &str) -> bool {
+    fn bound_abstract_socket_is_allowed(&self, context: Context, name: &str) -> bool {
         self.allowed_socket_names.contains(&name.to_owned())
-            || self.species.bound_abstract_socket_is_allowed(name)
+            || self.species.bound_abstract_socket_is_allowed(context, name)
     }
 
     /// Adds a file path to the allow list
@@ -835,8 +854,6 @@ impl FileDescriptorRegistry {
     ///   * A file descriptor's saved state is not equal to the current state
     #[tracing::instrument(level = "trace", skip_all)]
     pub fn audit(&self) -> AuditResult<()> {
-        debug_assert_single_threaded();
-
         for item in
             self.data.iter().filter(|entry| !entry.closed()).zip_longest(ProcFdIterator::new()?)
         {
@@ -882,17 +899,17 @@ impl FileDescriptorRegistry {
     }
 
     /// Queries the Zygote and species bound socket allow lists
-    fn bound_socket_path_is_allowed(&self, path: &str) -> bool {
+    fn bound_socket_path_is_allowed(&self, context: Context, path: &str) -> bool {
         ALLOWED_SOCKET_PATHS.contains(&path)
             || self.allowed_socket_paths.contains(&path.to_owned())
-            || self.species.bound_socket_path_is_allowed(path)
+            || self.species.bound_socket_path_is_allowed(context, path)
     }
 
     /// Queries the Zygote and species peer socket path allow lists
-    fn peer_socket_path_is_allowed(&self, path: &str) -> bool {
+    fn peer_socket_path_is_allowed(&self, context: Context, path: &str) -> bool {
         ALLOWED_PEER_SOCKET_PATHS.contains(&path)
             || self.allowed_peer_socket_paths.contains(&path.to_owned())
-            || self.species.peer_socket_path_is_allowed(path)
+            || self.species.peer_socket_path_is_allowed(context, path)
     }
 
     /// Iterate through the registry and perform all Close,
@@ -900,8 +917,6 @@ impl FileDescriptorRegistry {
     /// performed immediately after a fork event.
     #[tracing::instrument(level = "trace", skip(self))]
     pub fn execute_actions(&mut self, fork_type: ForkType) -> FdRegistryResult<()> {
-        debug_assert_single_threaded();
-
         let dev_null_fd = sys::open(DEV_NULL_PATH_C, libc::O_RDWR | libc::O_CLOEXEC, None)
             .map_err(FdRegistryError::DevNullFailure)?;
 
@@ -909,67 +924,73 @@ impl FileDescriptorRegistry {
             entry.execute(dev_null_fd, fork_type)?;
         }
 
+        sys::close(dev_null_fd).map_err(FdRegistryError::DevNullFailure)?;
+
         self.species.sync_fd_state();
+        self.update_externally_closed_fd_entries();
+
         Ok(())
     }
 
     /// Queries the Zygote and species allowed files lists.
-    fn file_is_allowed(&self, path: &CStr) -> FdRegistryResult<bool> {
+    fn file_is_allowed(&self, context: Context, path: &CStr) -> FdRegistryResult<bool> {
         let path_str = path.to_str().map_err(FdRegistryError::Utf8)?;
 
         Ok(ALLOWED_FILE_PATHS.contains(&path_str)
             || self.allowed_file_paths.iter().any(|allowed_path| allowed_path == path_str)
-            || self.species.file_is_allowed(path))
-    }
-
-    /// Searches through the sorted list of file descriptors (starting from
-    /// `index_state`) to check if a given descriptor is registered.
-    fn is_registered(&self, fd: RawFd, index_state: &mut usize, index_end: usize) -> bool {
-        while *index_state < index_end {
-            match self.data[*index_state].fd.cmp(&fd) {
-                Ordering::Less => *index_state += 1,
-                Ordering::Equal => {
-                    *index_state += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-
-        false
+            || self.species.file_is_allowed(context, path))
     }
 
     /// Close all file descriptors registered with `DupeNull`, `Close`, and
     /// `Reopen` actions.
     #[tracing::instrument(level = "trace", skip_all)]
     pub fn override_and_close(&mut self) -> FdRegistryResult<()> {
-        debug_assert_single_threaded();
-
         for entry in &mut self.data {
             entry.override_and_close()?;
         }
 
         self.species.sync_fd_state();
+        self.update_externally_closed_fd_entries();
+
         Ok(())
+    }
+
+    /// Update registry entries for file descriptors that have been closed outside
+    /// of the registry (e.g. by `Species::sync_fd_state`).
+    fn update_externally_closed_fd_entries(&mut self) {
+        for entry in &mut self.data {
+            // We are only interested in `Action::Ignore` entries here because others must be
+            // controlled by the registry (verified in `audit`).
+            if entry.action == Action::Ignore
+                && matches!(sys::fcntl_getfd(entry.fd), Err(sys::Error::Libc(ref errno)) if errno.is(libc::EBADF))
+            {
+                entry.state = EntryState::ClosedExternally;
+            }
+        }
     }
 
     /// Adds a file descriptor to the registry and associates it with the
     /// provided action.
     pub fn register(&mut self, fd: RawFd, action: Action) -> FdRegistryResult<()> {
-        debug_assert_single_threaded();
+        self.register_with_info(fd, action, FileDescriptorInfo::try_from(fd)?)
+    }
 
+    fn register_with_info(
+        &mut self,
+        fd: RawFd,
+        action: Action,
+        info: FileDescriptorInfo,
+    ) -> FdRegistryResult<()> {
         match self.data.binary_search_by(|entry| entry.fd.cmp(&fd)) {
             Ok(entry_index) => {
                 if self.data[entry_index].closed() {
-                    self.data[entry_index] =
-                        FileDescriptorEntry::new(fd, FileDescriptorInfo::try_from(fd)?, action);
+                    self.data[entry_index] = FileDescriptorEntry::new(fd, info, action);
                     Ok(())
                 } else {
                     Err(FdRegistryError::ReregisteredFd(fd))
                 }
             }
             Err(insert_index) => {
-                let info = FileDescriptorInfo::try_from(fd)?;
                 if action == Action::Reopen && !matches!(info, FileDescriptorInfo::File { .. }) {
                     Err(FdRegistryError::InvalidActionForFileType {
                         fd,
@@ -999,28 +1020,27 @@ impl FileDescriptorRegistry {
     /// Iterate through all open file descriptors and register any unregistered
     /// descriptors using a default action.
     #[tracing::instrument(level = "trace", skip_all)]
-    pub fn register_new(&mut self) -> FdRegistryResult<()> {
-        debug_assert_single_threaded();
-        assert!(self.data.is_sorted_by_key(|entry| entry.fd));
-
-        let mut registry_index: usize = 0;
-        let num_preexisting_entries = self.data.len();
+    pub fn register_new(&mut self, context: Context) -> FdRegistryResult<()> {
+        debug_assert!(self.data.is_sorted_by_key(|entry| entry.fd));
 
         for fd_result in ProcFdIterator::new()? {
             let fd = fd_result?;
-            if self.is_registered(fd, &mut registry_index, num_preexisting_entries) {
-                continue;
+            if let Ok(idx) = self.data.binary_search_by(|entry| entry.fd.cmp(&fd)) {
+                if !self.data[idx].closed() {
+                    continue;
+                }
             }
 
             let info = FileDescriptorInfo::try_from(fd)?;
+
             let action = match info {
                 FileDescriptorInfo::BoundSocket(SocketAddress::Abstract(ref name))
-                    if self.bound_abstract_socket_is_allowed(name) =>
+                    if self.bound_abstract_socket_is_allowed(context, name) =>
                 {
                     Action::DupeNull
                 }
                 FileDescriptorInfo::BoundSocket(SocketAddress::Path(ref path))
-                    if self.bound_socket_path_is_allowed(path) =>
+                    if self.bound_socket_path_is_allowed(context, path) =>
                 {
                     Action::DupeNull
                 }
@@ -1031,9 +1051,9 @@ impl FileDescriptorRegistry {
                     });
                 }
                 FileDescriptorInfo::ConnectedSocket(SocketAddress::Path(ref path))
-                    if self.peer_socket_path_is_allowed(path) =>
+                    if self.peer_socket_path_is_allowed(context, path) =>
                 {
-                    self.species.get_peer_socket_action(path).unwrap_or(Action::DupeNull)
+                    self.species.get_peer_socket_action(context, path).unwrap_or(Action::DupeNull)
                 }
                 FileDescriptorInfo::ConnectedSocket(address) => {
                     return Err(FdRegistryError::UnregisteredConnectedSocket {
@@ -1050,8 +1070,8 @@ impl FileDescriptorRegistry {
                 FileDescriptorInfo::File { ref path, .. } => {
                     let path_cstr = path.as_cstr().map_err(|_| FdRegistryError::InvalidCString)?;
 
-                    if self.file_is_allowed(path_cstr)? {
-                        self.species.get_file_action(path_cstr).unwrap_or(Action::Reopen)
+                    if self.file_is_allowed(context, path_cstr)? {
+                        self.species.get_file_action(context, path_cstr).unwrap_or(Action::Reopen)
                     } else {
                         return Err(FdRegistryError::UnregisteredFile {
                             fd,
@@ -1064,11 +1084,7 @@ impl FileDescriptorRegistry {
                 }
             };
 
-            self.data.push(FileDescriptorEntry::new(fd, info, action));
-        }
-
-        if self.data.len() != num_preexisting_entries {
-            self.data.sort_by_key(|entry| entry.fd);
+            self.register_with_info(fd, action, info)?;
         }
 
         Ok(())
@@ -1082,17 +1098,28 @@ impl FileDescriptorRegistry {
 
 #[cfg(test)]
 mod test {
-    use std::{fs::File, os::fd::AsRawFd};
+    use std::{
+        fs::File,
+        os::fd::{AsRawFd, IntoRawFd},
+    };
 
-    use zygote_sys::{self as sys, create_abstract_socket, create_bound_socket, AsCStr};
+    use zygote_core::test::{ZygoteBinaryPaths, manage_test};
+    use zygote_sys::{
+        self as sys, AsCStr, create_abstract_socket, create_bound_socket,
+        procfs::get_executable_path,
+    };
 
-    use super::{FileDescriptorInfo, SocketAddress};
-    use crate::test::manage_test;
-    use zygote_sys::procfs::get_executable_path;
+    use crate::{
+        file_descriptors::{
+            Action, AuditError, AuditErrorRepr, Context, FileDescriptorInfo,
+            FileDescriptorRegistry, SocketAddress,
+        },
+        species::link_library_and_extract_constructor,
+    };
 
     #[test]
     #[rustfmt::skip]
-    fn test_file_descriptor_info() {
+    fn file_descriptor_info() {
         manage_test(|| {
             // Test stdin
             assert!(
@@ -1120,24 +1147,232 @@ mod test {
                     FileDescriptorInfo::Fifo));
 
             // Test AbstractSocket
-            let abstract_socket_fd = create_abstract_socket(crate::test::SOCKET_NAME_1, libc::SOCK_DGRAM).unwrap();
+            let abstract_socket_fd = create_abstract_socket(zygote_core::test::SOCKET_NAME_1, libc::SOCK_DGRAM).unwrap();
             let info = FileDescriptorInfo::try_from(abstract_socket_fd).unwrap();
             assert!(
                 matches!(
                     info,
-                    FileDescriptorInfo::BoundSocket(SocketAddress::Abstract(name)) if name.to_string() == crate::test::SOCKET_NAME_1));
+                    FileDescriptorInfo::BoundSocket(SocketAddress::Abstract(name)) if name.to_string() == zygote_core::test::SOCKET_NAME_1));
 
             // Test BoundSocket
-            let bound_socket_fd = create_bound_socket(crate::test::SOCKET_PATH_1, libc::SOCK_DGRAM).unwrap();
+            let bound_socket_fd = create_bound_socket(zygote_core::test::SOCKET_PATH_1, libc::SOCK_DGRAM).unwrap();
             assert!(
                 matches!(
                     FileDescriptorInfo::try_from(bound_socket_fd).unwrap(),
-                    FileDescriptorInfo::BoundSocket(SocketAddress::Path(path)) if path.to_string() == crate::test::SOCKET_PATH_1));
+                    FileDescriptorInfo::BoundSocket(SocketAddress::Path(path)) if path.to_string() == zygote_core::test::SOCKET_PATH_1));
 
             sys::close(pipe0).unwrap();
             sys::close(pipe1).unwrap();
             sys::close(abstract_socket_fd).unwrap();
             sys::close(bound_socket_fd).unwrap();
+        });
+    }
+
+    #[test]
+    fn registry_allow_lists() {
+        manage_test(|| {
+            let paths = ZygoteBinaryPaths::new().unwrap();
+
+            // SAFETY: The build system is responsible for placing the Mock species' library in this location.
+            let turtle =
+                unsafe { link_library_and_extract_constructor(paths.libzygote_species_mock) }
+                    .unwrap()();
+
+            let mut registry =
+                FileDescriptorRegistry::new(turtle).expect("Failed to create registry");
+
+            // Test allow_file
+            let file_path = "/test/allowed/file".to_string();
+            registry.allow_file(file_path.clone());
+            assert!(registry.allowed_file_paths.contains(&file_path));
+
+            // Test allow_abstract_socket
+            let socket_name = "test_abstract_socket".to_string();
+            registry.allow_abstract_socket(socket_name.clone());
+            assert!(registry.allowed_socket_names.contains(&socket_name));
+            assert!(registry.bound_abstract_socket_is_allowed(Context::ServerNew, &socket_name));
+
+            // Test allow_bound_socket
+            let socket_path = "/test/bound/socket".to_string();
+            registry.allow_bound_socket(socket_path.clone());
+            assert!(registry.allowed_socket_paths.contains(&socket_path));
+        });
+    }
+
+    #[test]
+    fn registry_initial_state() {
+        manage_test(|| {
+            let paths = ZygoteBinaryPaths::new().unwrap();
+            // SAFETY: The build system is responsible for placing the Mock species' library in this location.
+            let turtle =
+                unsafe { link_library_and_extract_constructor(paths.libzygote_species_mock) }
+                    .unwrap()();
+
+            let registry = FileDescriptorRegistry::new(turtle).unwrap();
+            // Stdio should be registered
+            assert_eq!(registry.data.len(), 3);
+            assert_eq!(registry.data[0].fd, 0);
+            assert_eq!(registry.data[1].fd, 1);
+            assert_eq!(registry.data[2].fd, 2);
+        });
+    }
+
+    #[test]
+    fn registry_post_speciation_ignore() {
+        manage_test(|| {
+            let paths = ZygoteBinaryPaths::new().unwrap();
+
+            // SAFETY: The build system is responsible for placing the Mock species' library in this location.
+            let turtle =
+                unsafe { link_library_and_extract_constructor(paths.libzygote_species_mock) }
+                    .unwrap()();
+
+            let mut registry =
+                FileDescriptorRegistry::new(turtle).expect("Failed to create registry");
+
+            // Create a temporary file which is NOT registered.
+            let path = "/tmp/zygote_test_file";
+            let file = File::create(path).unwrap();
+
+            // In ServerNew context, registering this unregistered File should fail.
+            let res = registry.register_new(Context::ServerNew);
+            assert!(res.is_err());
+
+            // In PostSpeciation context, it should succeed and register them as Ignore.
+            let res = registry.register_new(Context::PostSpeciation);
+            assert!(res.is_ok());
+
+            // Clean up
+            drop(file);
+            std::fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[test]
+    fn registry_register_recycled_fd() {
+        manage_test(|| {
+            let paths = ZygoteBinaryPaths::new().unwrap();
+            let turtle =
+                // SAFETY: The build system is responsible for placing the Mock species' library in
+                // this location.
+                unsafe { link_library_and_extract_constructor(paths.libzygote_species_mock) }
+                    .unwrap()();
+
+            let mut registry =
+                FileDescriptorRegistry::new(turtle).expect("Failed to create registry");
+
+            // Create a temporary file and register it to the registry.
+            let file_path1 = "/tmp/zygote_test_recycled_file1";
+            let file1 = File::create(file_path1).unwrap();
+            let raw_fd1 = file1.into_raw_fd();
+            registry.allow_file(file_path1.to_string());
+            registry.register(raw_fd1, Action::Close).unwrap();
+
+            // Execute actions: closes raw_fd1 and sets entry.executed = true.
+            registry.execute_actions(crate::file_descriptors::ForkType::Subspecies).unwrap();
+
+            // Verify that the entry for raw_fd1 is marked as closed.
+            let closed_entry = registry.data.iter().find(|entry| entry.fd == raw_fd1).unwrap();
+            assert!(closed_entry.closed());
+
+            // Create a second temporary file (which re-uses the closed FD).
+            let file_path2 = "/tmp/zygote_test_recycled_file2";
+            let file2 = File::create(file_path2).unwrap();
+            let raw_fd2 = file2.as_raw_fd();
+            assert_eq!(raw_fd1, raw_fd2);
+            registry.allow_file(file_path2.to_string());
+
+            // Call register_new: this overwrites the closed entry for the new file.
+            registry.register_new(Context::PostSpeciation).unwrap();
+
+            // Verify closed raw_fd1 is purged and raw_fd2 is active in registry.data.
+            assert!(!registry.data.iter().any(|entry| entry.fd == raw_fd1 && entry.closed()));
+            assert!(registry.data.iter().any(|entry| entry.fd == raw_fd2 && !entry.closed()));
+
+            // Audit should pass without errors (ignoring harmless stdout/err offset differences
+            // from test logging).
+            match registry.audit() {
+                Ok(()) => {}
+                Err(AuditError(AuditErrorRepr::RegistryStateMismatch {
+                    fd,
+                    mut expected,
+                    mut actual,
+                })) if fd == 1 || fd == 2 => {
+                    if let FileDescriptorInfo::File { ref mut offset, .. } = *expected {
+                        *offset = 0;
+                    }
+                    if let FileDescriptorInfo::File { ref mut offset, .. } = *actual {
+                        *offset = 0;
+                    }
+                    assert_eq!(
+                        expected, actual,
+                        "Audit failed with non-offset mismatch on stdio fd {fd}"
+                    );
+                }
+                Err(err) => panic!("Audit failed: {:?}", err),
+            }
+
+            // Clean up
+            drop(file2);
+            std::fs::remove_file(file_path1).unwrap();
+            std::fs::remove_file(file_path2).unwrap();
+        });
+    }
+
+    #[test]
+    fn registry_ignore_fd_closed_externally() {
+        manage_test(|| {
+            let paths = ZygoteBinaryPaths::new().unwrap();
+            let turtle =
+                // SAFETY: The build system is responsible for placing the Mock species' library in
+                // this location.
+                unsafe { link_library_and_extract_constructor(paths.libzygote_species_mock) }
+                    .unwrap()();
+
+            let mut registry =
+                FileDescriptorRegistry::new(turtle).expect("Failed to create registry");
+
+            // Create a temporary file and register it to the registry as Action::Ignore.
+            let file_path = "/tmp/zygote_test_ignore_closed_file";
+            let file = File::create(file_path).unwrap();
+            let raw_fd = file.into_raw_fd();
+            registry.allow_file(file_path.to_string());
+            registry.register(raw_fd, Action::Ignore).unwrap();
+
+            // Simulate external closure (e.g. sync_fd_state calling __android_log_close).
+            sys::close(raw_fd).unwrap();
+
+            // Execute actions: should detect raw_fd is closed and mark entry.executed = true.
+            registry.execute_actions(crate::file_descriptors::ForkType::Subspecies).unwrap();
+
+            // Verify that the entry for raw_fd is marked as closed.
+            let closed_entry = registry.data.iter().find(|entry| entry.fd == raw_fd).unwrap();
+            assert!(closed_entry.closed());
+
+            // Audit should pass without errors for the closed Action::Ignore fd.
+            match registry.audit() {
+                Ok(()) => {}
+                Err(AuditError(AuditErrorRepr::RegistryStateMismatch {
+                    fd,
+                    mut expected,
+                    mut actual,
+                })) if fd == 1 || fd == 2 => {
+                    if let FileDescriptorInfo::File { ref mut offset, .. } = *expected {
+                        *offset = 0;
+                    }
+                    if let FileDescriptorInfo::File { ref mut offset, .. } = *actual {
+                        *offset = 0;
+                    }
+                    assert_eq!(
+                        expected, actual,
+                        "Audit failed with non-offset mismatch on stdio fd {fd}"
+                    );
+                }
+                Err(err) => panic!("Audit failed: {:?}", err),
+            }
+
+            // Clean up
+            std::fs::remove_file(file_path).unwrap();
         });
     }
 }

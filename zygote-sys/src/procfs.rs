@@ -153,9 +153,9 @@ impl Iterator for ProcFdIterator {
     }
 }
 
-/// Read file descriptor information from procfs into a CStringBuffer.
-pub fn get_proc_fd_link_info(fd: RawFd) -> ProcFsResult<crate::CStringBuffer> {
-    let mut path_cstr_buff = ArrayVec::<u8, { crate::BUFFER_SIZE_STRINGS }>::new();
+/// Read file descriptor information from procfs into a [`crate::zeroed::Buffer`].
+pub fn get_proc_fd_link_info(fd: RawFd) -> ProcFsResult<crate::zeroed::Buffer> {
+    let mut path_cstr_buff = ArrayVec::<u8, { crate::BUFFER_SIZE_DEFAULT }>::new();
 
     // The buffer size (512) can store more decimal digits than can be
     // represented in the file descriptor storage type.
@@ -223,10 +223,10 @@ impl ProcStat {
 
         Ok(Self {
             pid:         pid_str.parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(pid_str.to_owned()))?,
-            pgrp:        rest[ 2].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[2].to_owned()))?,
-            minflt:      rest[ 7].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[7].to_owned()))?,
-            cminflt:     rest[ 8].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[8].to_owned()))?,
-            majflt:      rest[ 9].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[9].to_owned()))?,
+            pgrp:        rest[ 2].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[ 2].to_owned()))?,
+            minflt:      rest[ 7].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[ 7].to_owned()))?,
+            cminflt:     rest[ 8].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[ 8].to_owned()))?,
+            majflt:      rest[ 9].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[ 9].to_owned()))?,
             cmajflt:     rest[10].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[10].to_owned()))?,
             utime:       rest[11].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[11].to_owned()))?,
             stime:       rest[12].parse().map_err(|_| ProcFsError::UnexpectedProcStatFormat(rest[12].to_owned()))?,
@@ -239,7 +239,13 @@ impl ProcStat {
 
 #[cfg(test)]
 mod test {
-    use crate::test::manage_test;
+    use std::{fs::File, os::fd::IntoRawFd};
+
+    use googletest::prelude::*;
+
+    use zygote_core::test::manage_test;
+
+    use crate::AsCStr;
 
     #[test]
     fn test_open_file_descriptors() {
@@ -249,6 +255,92 @@ mod test {
             assert!(matches!(it.next(), Some(Ok(1))));
             assert!(matches!(it.next(), Some(Ok(2))));
             assert!(it.next().is_none());
+        });
+    }
+
+    #[test]
+    fn test_proc_stat_get() {
+        manage_test(|| {
+            let stat = super::ProcStat::get().unwrap();
+            assert_eq!(stat.pid, std::process::id());
+            assert_that!(stat.num_threads, gt(0));
+        });
+    }
+
+    #[test]
+    fn test_get_proc_fd_path() {
+        manage_test(|| {
+            let path = super::get_proc_fd_path(123);
+            assert_eq!(path.to_str().unwrap(), "/proc/self/fd/123");
+        });
+    }
+
+    #[test]
+    fn test_get_proc_fd_link_info() {
+        manage_test(|| {
+            let file = File::open("/dev/null").unwrap();
+            let fd = file.into_raw_fd();
+            let link_info = super::get_proc_fd_link_info(fd).unwrap();
+            assert_eq!(link_info.as_cstr().unwrap(), c"/dev/null");
+            crate::close(fd).unwrap();
+        });
+    }
+
+    #[test]
+    fn test_get_executable_path() {
+        manage_test(|| {
+            let path = super::get_executable_path().unwrap();
+            assert!(path.exists());
+        });
+    }
+
+    #[test]
+    fn test_assert_fd_open() {
+        manage_test(|| {
+            let file = File::open("/dev/null").unwrap();
+            let fd = file.into_raw_fd();
+            super::assert_fd_open(fd);
+            crate::close(fd).unwrap();
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_assert_fd_open_panic() {
+        manage_test(|| {
+            super::assert_fd_open(12345);
+        });
+    }
+
+    #[test]
+    fn test_assert_fd_closed() {
+        manage_test(|| {
+            let file = File::open("/dev/null").unwrap();
+            let fd = file.into_raw_fd();
+            // SAFETY: Explicitly close the file descriptor that we
+            //         just took ownership of.
+            unsafe { libc::close(fd) };
+            super::assert_fd_closed(fd);
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_assert_single_threaded_panic() {
+        manage_test(|| {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let barrier_clone = barrier.clone();
+
+            let handle = std::thread::spawn(move || {
+                barrier_clone.wait(); // Sync with main thread
+                barrier_clone.wait(); // Sync again to keep thread alive
+            });
+
+            barrier.wait(); // Wait for thread to be ready
+            super::assert_single_threaded(); // Should panic here
+            barrier.wait(); // Unblock the spawned thread
+
+            handle.join().unwrap();
         });
     }
 }

@@ -18,30 +18,43 @@
 //! This executable can be used to preload and initialize resources before
 //! forking child processes.
 
-use std::{convert::Infallible, ffi::OsStr, os::fd::RawFd, path::Path};
+use std::{convert::Infallible, ffi::OsStr, os::fd::RawFd, path::Path, time::Instant};
 
 use arrayvec::ArrayVec;
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
+use log::{error, info, warn};
 use thiserror::Error;
-use tracing::{error, info, warn};
 
 #[allow(unused_imports)]
 use crate::debug_assert_ok;
 use crate::{
     child_process, config,
     file_descriptors::{self, FdRegistryError, FileDescriptorRegistry, ForkType},
-    species::SpeciesRef,
+    species::{self, SpeciesPtr},
 };
 use zygote_messages::{
-    self as messages, FromParcel, Message, MessageBuffer, SpawnParamsCommon, ToParcel,
-    MESSAGE_BUFFER_SIZE,
+    self as messages, FromParcel, MESSAGE_BUFFER_SIZE, Message, MessageBuffer, SpawnParamsCommon,
+    ToParcel,
 };
+
+#[derive(Debug, Clone, Copy)]
+struct TaggedMessageBuffer {
+    buffer: MessageBuffer,
+    arrival_time: Instant,
+}
+
+impl From<MessageBuffer> for TaggedMessageBuffer {
+    fn from(buffer: MessageBuffer) -> Self {
+        Self { buffer, arrival_time: Instant::now() }
+    }
+}
 use zygote_sys::{
-    self as sys,
-    procfs::{self, debug_assert_single_threaded, get_proc_fd_path, ProcStat},
-    EpollEvent, EpollHandle,
+    self as sys, EpollEvent, EpollHandle,
     LoopControl::{self, *},
     LoopExit, TaskFailure, WaitId,
+    procfs::{
+        self, ProcStat, assert_single_threaded, debug_assert_single_threaded, get_proc_fd_path,
+    },
 };
 
 const BUFFER_SIZE_CLIENT_SOCKETS: usize = 16;
@@ -49,7 +62,7 @@ const BUFFER_SIZE_EPOLL_EVENTS: usize = 32;
 const SERVER_SOCKET_BACKLOG: core::ffi::c_int = 10;
 
 #[repr(i8)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum EpollTag {
     Client = 0,
     Server = 1,
@@ -313,6 +326,10 @@ pub enum ServerError {
     /// the signalfd.
     #[error(transparent)]
     SignalHandlerFailure(#[from] SignalHandlerError),
+
+    /// A failure was encountered while loading the species library.
+    #[error(transparent)]
+    SpeciesFailure(#[from] species::Error),
 }
 
 /// Result type for [`Server`]
@@ -332,7 +349,7 @@ type ServerControlResult<T, E> = std::result::Result<ServerControl<T>, E>;
 #[derive(Debug)]
 pub struct Server {
     name: String,
-    species: SpeciesRef,
+    species: SpeciesPtr,
     pid: libc::pid_t,
 
     registry: FileDescriptorRegistry,
@@ -359,7 +376,8 @@ impl Server {
     pub fn new(config: &config::Server) -> ServerResult<Self> {
         info!("Constructing server");
 
-        let mut registry = FileDescriptorRegistry::new(config.species)?;
+        let species = config.species()?;
+        let mut registry = FileDescriptorRegistry::new(species.clone())?;
 
         let epoll_handle = EpollHandle::new().map_err(ServerError::Poll)?;
         // SAFETY: The epoll fd will be closed in two circumstances:
@@ -404,12 +422,12 @@ impl Server {
             .map_err(ServerError::Poll)?;
 
         // Register any unregistered file descriptors such as those used for logging.
-        registry.register_new()?;
+        registry.register_new(file_descriptors::Context::ServerNew)?;
         registry.audit().map_err(|error| ServerError::FdRegistryFailure(error.into()))?;
 
         let server = Self {
             name: config.name.clone(),
-            species: config.species,
+            species,
             pid: sys::getpid(),
 
             registry,
@@ -632,14 +650,14 @@ impl Server {
         client_fd: RawFd,
     ) -> ServerControlResult<impl FnOnce() -> Infallible + use<>, ClientError> {
         let client_event_status = sys::try_until_would_block(
-            || sys::recvmsg::<MESSAGE_BUFFER_SIZE>(client_fd),
-            &mut |(readlen, message_buffer): (isize, MessageBuffer)| {
+            || sys::recvmsg::<TaggedMessageBuffer, MESSAGE_BUFFER_SIZE>(client_fd),
+            &mut |(readlen, tagged_buffer): (isize, TaggedMessageBuffer)| {
                 if readlen == 0 {
                     return Ok::<_, ClientError>(Break(ServerControl::PollContinue));
                 }
 
-                match Message::try_from_parcel(&message_buffer) {
-                    Ok(_) => match self.dispatch_message_handler(client_fd, message_buffer) {
+                match Message::try_from_parcel(&tagged_buffer.buffer) {
+                    Ok(_) => match self.dispatch_message_handler(client_fd, tagged_buffer) {
                         Continue => Ok(Continue),
                         Break(value) => Ok(Break(value?)),
                     },
@@ -770,9 +788,9 @@ impl Server {
     fn dispatch_message_handler(
         &mut self,
         fd: RawFd,
-        message_buffer: MessageBuffer,
+        tagged_buffer: TaggedMessageBuffer,
     ) -> LoopControl<ServerControlResult<impl FnOnce() -> Infallible + use<>, ClientError>> {
-        match Message::try_from_parcel(&message_buffer) {
+        match Message::try_from_parcel(&tagged_buffer.buffer) {
             Ok(message) => {
                 if cfg!(debug_assertions) {
                     info!(
@@ -803,12 +821,12 @@ impl Server {
 
                         Continue
                     }
-                    Message::Spawn { .. } => self.handle_message_spawn(fd, message_buffer),
+                    Message::Spawn { .. } => self.handle_message_spawn(fd, tagged_buffer.buffer),
                     Message::SpawnSubspecies { socket_path, .. } => self
                         .handle_message_spawn_subspecies(
                             fd,
                             socket_path.to_string(),
-                            message_buffer,
+                            tagged_buffer,
                         ),
                     Message::Stat => self.handle_message_stat(fd),
                     msg => {
@@ -880,6 +898,9 @@ impl Server {
         // species-specific code during initialization must be terminated when
         // control is returned to the process-server.
         debug_assert_single_threaded();
+
+        self.species.prefork();
+
         debug_assert_ok!(self.registry.audit());
 
         let message =
@@ -893,7 +914,7 @@ impl Server {
             return Break(Err(ClientError::MissingSpawnParams));
         };
 
-        // let clone_args = sys::clone_args::new();
+        let clone_args = sys::CloneArgs::new();
 
         // SAFETY: This is called in a single-threaded context.
         //
@@ -905,9 +926,7 @@ impl Server {
         //         ERESTARTNOINTR will not trigger during normal operations as
         //         signals are handled via a signalfd and not asynchronous
         //         signal handlers.  Errors are logged below.
-        //
-        // TODO: Revert to using `clone3` after b/439747272 is resolved
-        match unsafe { sys::fork() } {
+        match unsafe { sys::clone3(&clone_args) } {
             Ok(0) => {
                 // Child process
 
@@ -945,22 +964,25 @@ impl Server {
                     error!("Version 2 cgroup contains an enabled domain controller: <TODO>");
                 } else if errno.is(libc::EEXIST) {
                     error!("`set_tid` value already exists in the current namespace");
-                // } else if errno.is(libc::EINVAL) {
-                //     error!(
-                //         "Invalid argument combination to `clone3()` (see man page for details): {clone_args:?}"
-                //     );
+                } else if errno.is(libc::EINVAL) {
+                    error!(
+                        "Invalid argument combination to `clone3()` (see man page for details): {clone_args:?}"
+                    );
                 } else if errno.is(libc::ENOMEM) {
                     error!("Cannot allocate sufficient memory for a new process");
-                // } else if errno.is(libc::ENOSPC) {
-                //     error!(
-                //         "Either CLONE_NEWPID or CLONE_NEWUSER were specified and the resulting number of nested namespaces would exceed the maximum allowed depth: {clone_args:?}");
+                } else if errno.is(libc::ENOSPC) {
+                    error!(
+                        "Either CLONE_NEWPID or CLONE_NEWUSER were specified and the resulting number of nested namespaces would exceed the maximum allowed depth: {clone_args:?}"
+                    );
                 } else if errno.is(libc::EOPNOTSUPP) {
                     // TODO: Print the actual cgroup path once it is present in the spawn params.
                     error!(
                         "Destination version 2 cgroup is currently in a domain invalid state: <TODO>"
                     );
-                // } else if errno.is(libc::EPERM) {
-                //     error!("Server lacks the correct permissions to clone with the provided arguments: {clone_args:?}");
+                } else if errno.is(libc::EPERM) {
+                    error!(
+                        "Server lacks the correct permissions to clone with the provided arguments: {clone_args:?}"
+                    );
                 } else {
                     error!("Unexpected error code returned by call to `clone3()`: {errno}");
                 }
@@ -980,11 +1002,7 @@ impl Server {
         fd: RawFd,
         message_buffer: MessageBuffer,
     ) -> LoopControl<ServerControlResult<impl FnOnce() -> Infallible + use<>, ClientError>> {
-        // Creating local copies avoids capturing additional references.
-        let species: SpeciesRef = self.species;
-        let re_init_data = species.gather_reinitialization_data();
-
-        self.handle_spawn(fd, message_buffer, move |_, spawn_params| {
+        self.handle_spawn(fd, message_buffer, move |server, spawn_params| {
             // SAFETY: The contents of this message were received from a bound
             //         UNIX Domain socket.  Processes with permission to read
             //         and write to this socket are considered authorized to
@@ -995,6 +1013,8 @@ impl Server {
             //         This ensures that all file descriptor registry actions
             //         are taken before control is passed to the species code.
             let spawn_message = unsafe { messages::SpawnMessage::new(message_buffer) };
+
+            let mut species = server.species.clone();
 
             Ok(ServerControl::Trampoline(move || {
                 debug_assert_single_threaded();
@@ -1014,12 +1034,7 @@ impl Server {
                     // error is fatal.
                     let spawn_payload = message.get_spawn_payload().expect("Missing spawn payload");
 
-                    child_process::re_initialize(
-                        species,
-                        re_init_data,
-                        &spawn_params,
-                        spawn_payload,
-                    );
+                    child_process::re_initialize(species.as_mut(), &spawn_params, spawn_payload);
 
                     species.gestate(&spawn_params, spawn_payload)
                 })
@@ -1032,20 +1047,24 @@ impl Server {
         &mut self,
         fd: RawFd,
         socket_path: String,
-        message_buffer: MessageBuffer,
+        tagged_buffer: TaggedMessageBuffer,
     ) -> LoopControl<ServerControlResult<Thunk, ClientError>> {
-        let re_init_data = self.species.gather_reinitialization_data();
-        // Creating local copies avoids capturing additional references.
-        let species: SpeciesRef = self.species;
+        self.handle_spawn(fd, tagged_buffer.buffer, move |server, spawn_params| {
+            let latency_ms = tagged_buffer.arrival_time.elapsed().as_millis() as i64;
+            let subspecies_name = spawn_params.process_name.as_deref().unwrap_or_default();
+            server.species.on_fork_subspecies(subspecies_name, latency_ms);
 
-        self.handle_spawn(fd, message_buffer, move |server, spawn_params| {
-            let message =
-                Message::try_from_parcel(&message_buffer).expect("Verified message is now invalid");
+            let message = Message::try_from_parcel(&tagged_buffer.buffer)
+                .expect("Verified message is now invalid");
             let spawn_payload =
                 message.get_spawn_payload().ok_or(ClientError::MissingSpawnPayload)?;
-            child_process::re_initialize(species, re_init_data, &spawn_params, spawn_payload);
+            child_process::re_initialize(server.species.as_mut(), &spawn_params, spawn_payload);
 
-            species.speciate(spawn_payload);
+            server.species.speciate(spawn_payload);
+            assert_single_threaded();
+
+            server.registry.register_new(file_descriptors::Context::PostSpeciation)?;
+
             server
                 .re_initialize_as_subspecies(socket_path)
                 .map_err(|_| ClientError::Reinitialization)?;
@@ -1113,6 +1132,7 @@ impl Server {
             //         may be called.
             let dlopen_result =
                 unsafe { Library::open(Some(library_path), RTLD_GLOBAL | RTLD_NOW) };
+            assert_single_threaded();
 
             match dlopen_result {
                 Ok(library) => {
@@ -1128,22 +1148,39 @@ impl Server {
             };
         }
 
-        // TODO: Add a callback to the species to allow it to preload libraries
+        // Give the species implementation a chance to preload resources.
+        self.species.preload()?;
+        assert_single_threaded();
 
         Ok(())
     }
 
     fn remove_client_socket(&mut self, fd: RawFd) -> ClientResult<()> {
         self.registry.remove(fd)?;
-        self.epoll_handle.remove(fd).map_err(ClientError::Poll)?;
+        match self.epoll_handle.remove(fd) {
+            Ok(_) => {}
+            Err(sys::Error::Libc(ref errno))
+                if errno.matches(&[libc::EBADF, libc::ENOENT, libc::EPERM]) =>
+            {
+                warn!("Ignoring {errno} while removing client socket {fd} from epoll");
+            }
+            Err(err) => return Err(ClientError::Poll(err)),
+        }
         self.client_sockets.remove(
             self.client_sockets
                 .iter()
                 .position(|&search_fd| search_fd == fd)
-                .ok_or_else(|| ClientError::InvalidClientSocketFd(fd))?,
+                .ok_or(ClientError::InvalidClientSocketFd(fd))?,
         );
 
-        sys::close(fd).map(|_| ()).map_err(|err| ClientError::Close(fd, err))
+        match sys::close(fd) {
+            Ok(_) => Ok(()),
+            Err(sys::Error::Libc(ref errno)) if errno.is(libc::EBADF) => {
+                warn!("Ignoring EBADF while closing client socket {fd}");
+                Ok(())
+            }
+            Err(err) => Err(ClientError::Close(fd, err)),
+        }
     }
 
     /// Execute the main server loop until the server receives a SIGTERM or
@@ -1204,5 +1241,36 @@ impl Drop for Server {
                 sys::build_sigset(Self::blocked_signals()).expect("Failed to build signal set");
             sys::sigprocmask(libc::SIG_UNBLOCK, &sigset).expect("Failed to unset signal mask");
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn epoll_data_packing() {
+        let fd: RawFd = 42;
+
+        for tag in [EpollTag::Client, EpollTag::Server, EpollTag::Signal] {
+            let data = EpollData::new(fd, tag);
+            let packed: u64 = data.into();
+
+            // Verify low 32 bits are the FD
+            assert_eq!(packed as u32, fd as u32);
+            // Verify high bits are the tag
+            assert_eq!((packed >> 32) as i8, tag as i8);
+
+            let unpacked = EpollData::try_from(packed).expect("Failed to unpack EpollData");
+            assert_eq!(unpacked.fd, fd);
+            assert_eq!(unpacked.class, tag);
+        }
+    }
+
+    #[test]
+    fn epoll_data_invalid_tag() {
+        let invalid_packed: u64 = 0x0F00000000; // Tag 15
+        let result = EpollData::try_from(invalid_packed);
+        assert!(result.is_err());
     }
 }

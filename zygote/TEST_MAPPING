@@ -1,0 +1,13 @@
+{
+  "postsubmit": [
+    {
+      "name": "zygote_next_unit_tests"
+    },
+    {
+      "name": "zygote_next_integration_test_fd_no_panic"
+    },
+    {
+      "name": "zygote_next_integration_test_server"
+    }
+  ]
+}

@@ -45,7 +45,6 @@ pub const MESSAGE_BUFFER_INIT: [u8; MESSAGE_BUFFER_SIZE] = [0; MESSAGE_BUFFER_SI
 pub type MessageBuffer = [u8; MESSAGE_BUFFER_SIZE];
 
 /// The maximum size for buffers holding message arguments.
-#[allow(dead_code)]
 const MESSAGE_ARG_BUFFER_MAX: usize = 32;
 
 /// Possible errors when handling Zygote Messages
@@ -139,14 +138,9 @@ fn marshal_string<'builder>(
 }
 
 fn unmarshal_capability_flags(cap: &RawCap) -> Option<CapabilityFlags> {
-    if *cap == RawCap::MAX {
-        None
-    } else {
-        Some(CapabilityFlags::from_bits_truncate(*cap))
-    }
+    if *cap == RawCap::MAX { None } else { Some(CapabilityFlags::from_bits_truncate(*cap)) }
 }
 
-#[cfg(feature = "libapp")]
 fn unmarshal_libapp_args<'a>(
     args: &flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<&'a str>>,
 ) -> ArrayVec<&'a str, { MESSAGE_ARG_BUFFER_MAX }> {
@@ -458,8 +452,8 @@ impl TryToParcel for MessageParser {
 #[unmarshal_from(source_type = inner::SpawnSubspecies<'a>, field = payload)]
 pub enum SpawnPayload<'a> {
     /// Spawn data for [`species::android_native::App`]
-    #[inner_type_name = "SpawnAndroidNative"]
-    AndroidNative {
+    #[inner_type_name = "SpawnAndroidManaged"]
+    AndroidManaged {
         /// Name of the package to start
         #[marshal(packed)]
         package: &'a str,
@@ -471,10 +465,16 @@ pub enum SpawnPayload<'a> {
         runtime_flags: u32,
         /// Whether or not to run the process as top-app.
         top_app: bool,
+        /// The ISA of the app's binaries.
+        #[marshal(packed)]
+        instruction_set: Option<&'a str>,
+        /// The directory of the application data.
+        #[marshal(packed)]
+        app_data_dir: Option<&'a str>,
     },
     /// Spawn data for the subspecies Zygote
-    #[inner_type_name = "SpawnSubspeciesAndroidNative"]
-    AndroidNativeSubspecies {
+    #[inner_type_name = "SpawnSubspeciesAndroidManaged"]
+    AndroidManagedSubspecies {
         /// The target SDK version for the app.
         target_sdk_version: i32,
         /// Additional flags for the runtime.
@@ -482,6 +482,9 @@ pub enum SpawnPayload<'a> {
         /// Path to the library to load
         #[marshal(packed)]
         library_path: &'a str,
+        /// Path to the RELRO file
+        #[marshal(packed)]
+        library_relro_path: Option<&'a str>,
         /// Directories to search for libraries
         #[marshal(packed)]
         library_dirs: &'a str,
@@ -503,9 +506,86 @@ pub enum SpawnPayload<'a> {
         uid_gid_min: u32,
         /// Maximum UID/GID for the subspecies zygote's UID/GID range
         uid_gid_max: u32,
+        /// Reserved address for the subspecies library
+        reserved_address: u64,
+        /// Reserved size for the subspecies library
+        reserved_size: u64,
+    },
+    /// Spawn data for [`species::android_native::App`]
+    #[inner_type_name = "SpawnAndroidNative"]
+    AndroidNative {
+        /// Name of the package to start
+        #[marshal(packed)]
+        package: &'a str,
+        /// Id of the spawn request
+        start_seq: i64,
+        /// The target SDK version for the app.
+        target_sdk_version: i32,
+        /// Additional flags for the runtime.
+        runtime_flags: u32,
+        /// Whether or not to run the process as top-app.
+        top_app: bool,
+        /// The ISA of the app's binaries.
+        #[marshal(packed)]
+        instruction_set: Option<&'a str>,
+        /// The directory of the application data.
+        #[marshal(packed)]
+        app_data_dir: Option<&'a str>,
+        /// The UID used when calculating the cgroup paths.
+        #[marshal(default = -1)]
+        #[unmarshal(valid_range = (1..))]
+        cgroup_uid: Option<i32>,
+    },
+    /// Spawn data for the subspecies Zygote
+    #[inner_type_name = "SpawnSubspeciesAndroidNative"]
+    AndroidNativeSubspecies {
+        /// The target SDK version for the app.
+        target_sdk_version: i32,
+        /// Additional flags for the runtime.
+        runtime_flags: u32,
+        /// Path to the library to load
+        #[marshal(packed)]
+        library_path: &'a str,
+        /// Path to the RELRO file
+        #[marshal(packed)]
+        library_relro_path: Option<&'a str>,
+        /// Directories to search for libraries
+        #[marshal(packed)]
+        library_dirs: &'a str,
+        /// Permitted library paths
+        #[marshal(packed)]
+        permitted_library_paths: &'a str,
+        /// Whether or not the created linker namespace is shared
+        shared: bool,
+        /// APK paths
+        #[marshal(packed)]
+        zip_path: &'a str,
+        /// libraries specified in app's <uses-library>
+        #[marshal(packed)]
+        native_shared_lib_path: &'a str,
+        /// Preload function
+        #[marshal(packed)]
+        preload_func: Option<&'a str>,
+        /// Minimum UID/GID for the subspecies zygote's UID/GID range
+        uid_gid_min: u32,
+        /// Maximum UID/GID for the subspecies zygote's UID/GID range
+        uid_gid_max: u32,
+        /// Reserved address for the subspecies library
+        reserved_address: u64,
+        /// Reserved size for the subspecies library
+        reserved_size: u64,
+        /// The ISA of the app's binaries.
+        #[marshal(packed)]
+        instruction_set: Option<&'a str>,
+        /// The directory of the application data.
+        #[marshal(packed)]
+        app_data_dir: Option<&'a str>,
+        /// The UID used when calculating the cgroup paths.
+        #[marshal(default = -1)]
+        #[unmarshal(valid_range = (1..))]
+        cgroup_uid: Option<i32>,
     },
     /// Spawn data for [`species::lib_app::App`]
-    #[cfg(feature = "libapp")]
     #[inner_type_name = "SpawnLibApp"]
     LibApp {
         /// Path to the shared library to load
@@ -578,9 +658,9 @@ impl SpawnCommonParser {
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "verbatim")]
 pub enum SpawnPayloadParser {
-    /// Request the creation of an AndroidNative process
-    #[cfg(all(target_os = "android", feature = "android-native"))]
-    AndroidNative {
+    /// Request the creation of an AndroidManaged process
+    #[cfg(all(target_os = "android", feature = "android-managed"))]
+    AndroidManaged {
         /// The package to execute
         #[arg(required(true))]
         package: String,
@@ -596,10 +676,14 @@ pub enum SpawnPayloadParser {
         /// Whether or not to run the process as top-app.
         #[arg(required(true))]
         top_app: bool,
+        /// The ISA of the app's binaries.
+        instruction_set: Option<String>,
+        /// The directory of the application data.
+        app_data_dir: Option<String>,
     },
     /// Request the creation of a subspecies Zygote process
-    #[cfg(all(target_os = "android", feature = "android-native"))]
-    AndroidNativeSubspecies {
+    #[cfg(all(target_os = "android", feature = "android-managed"))]
+    AndroidManagedSubspecies {
         /// The target SDK version for the app.
         #[arg(required(true))]
         target_sdk_version: i32,
@@ -609,6 +693,9 @@ pub enum SpawnPayloadParser {
         /// Path to the library to load
         #[arg(long, required(true))]
         library_path: String,
+        /// Path to the RELRO file
+        #[arg(long)]
+        library_relro_path: Option<String>,
         /// Directories to search for libraries
         #[arg(long)]
         library_dirs: String,
@@ -633,6 +720,92 @@ pub enum SpawnPayloadParser {
         /// Maximum UID/GID for the subspecies zygote's UID/GID range
         #[arg(long)]
         uid_gid_max: u32,
+        /// Reserved address for the library
+        #[arg(long)]
+        reserved_address: u64,
+        /// Reserved size for the library
+        #[arg(long)]
+        reserved_size: u64,
+    },
+    /// Request the creation of an AndroidNative process
+    #[cfg(all(target_os = "android", feature = "android-native"))]
+    AndroidNative {
+        /// The package to execute
+        #[arg(required(true))]
+        package: String,
+        /// Id of the spawn request
+        #[arg(required(true))]
+        start_seq: i64,
+        /// The target SDK version for the app.
+        #[arg(required(true))]
+        target_sdk_version: i32,
+        /// Additional flags for the runtime.
+        #[arg(required(true))]
+        runtime_flags: u32,
+        /// Whether or not to run the process as top-app.
+        #[arg(required(true))]
+        top_app: bool,
+        /// The ISA of the app's binaries.
+        instruction_set: Option<String>,
+        /// The directory of the application data.
+        app_data_dir: Option<String>,
+        /// The UID used when calculating the cgroup paths.
+        cgroup_uid: Option<i32>,
+    },
+    /// Request the creation of a subspecies Zygote process
+    #[cfg(all(target_os = "android", feature = "android-native"))]
+    AndroidNativeSubspecies {
+        /// The target SDK version for the app.
+        #[arg(required(true))]
+        target_sdk_version: i32,
+        /// Additional flags for the runtime.
+        #[arg(required(true))]
+        runtime_flags: u32,
+        /// Path to the library to load
+        #[arg(long, required(true))]
+        library_path: String,
+        /// Path to the RELRO file
+        #[arg(long)]
+        library_relro_path: Option<String>,
+        /// Directories to search for libraries
+        #[arg(long)]
+        library_dirs: String,
+        /// Permitted library paths
+        #[arg(long, required(true))]
+        permitted_library_paths: String,
+        /// Whether or not the created linker namespace is shared
+        #[arg(long)]
+        shared: bool,
+        /// APK paths
+        #[arg(long, required(true))]
+        zip_path: String,
+        /// libraries specified in app's <uses-library>
+        #[arg(long, required(true))]
+        native_shared_lib_path: String,
+        /// Preload function
+        #[arg(long)]
+        preload_func: Option<String>,
+        /// Minimum UID/GID for the subspecies zygote's UID/GID range
+        #[arg(long)]
+        uid_gid_min: u32,
+        /// Maximum UID/GID for the subspecies zygote's UID/GID range
+        #[arg(long)]
+        uid_gid_max: u32,
+        /// Reserved address for the library
+        #[arg(long)]
+        reserved_address: u64,
+        /// Reserved size for the library
+        #[arg(long)]
+        reserved_size: u64,
+        /// The ISA of the app's binaries.
+        #[arg(long)]
+        instruction_set: Option<String>,
+        /// The directory of the application data.
+        #[arg(long)]
+        app_data_dir: Option<String>,
+        /// The UID used when calculating the cgroup paths.
+        #[arg(long)]
+        cgroup_uid: Option<i32>,
     },
     /// Request the creation of a LibApp process
     #[cfg(feature = "libapp")]
@@ -657,25 +830,30 @@ impl SpawnPayloadParser {
     /// Construct a [`SpawnPayload`] from this enum
     pub fn to_spawn_payload(&self) -> Result<SpawnPayload<'_>> {
         match self {
-            #[cfg(all(target_os = "android", feature = "android-native"))]
-            SpawnPayloadParser::AndroidNative {
+            #[cfg(all(target_os = "android", feature = "android-managed"))]
+            SpawnPayloadParser::AndroidManaged {
                 package,
                 start_seq,
                 target_sdk_version,
                 runtime_flags,
                 top_app,
-            } => Ok(SpawnPayload::AndroidNative {
+                instruction_set,
+                app_data_dir,
+            } => Ok(SpawnPayload::AndroidManaged {
                 package: package.as_str(),
                 start_seq: *start_seq,
                 target_sdk_version: *target_sdk_version,
                 runtime_flags: *runtime_flags,
                 top_app: *top_app,
+                instruction_set: instruction_set.as_deref(),
+                app_data_dir: app_data_dir.as_deref(),
             }),
-            #[cfg(all(target_os = "android", feature = "android-native"))]
-            SpawnPayloadParser::AndroidNativeSubspecies {
+            #[cfg(all(target_os = "android", feature = "android-managed"))]
+            SpawnPayloadParser::AndroidManagedSubspecies {
                 target_sdk_version,
                 runtime_flags,
                 library_path,
+                library_relro_path,
                 library_dirs,
                 permitted_library_paths,
                 shared,
@@ -684,10 +862,13 @@ impl SpawnPayloadParser {
                 preload_func,
                 uid_gid_min,
                 uid_gid_max,
-            } => Ok(SpawnPayload::AndroidNativeSubspecies {
+                reserved_address,
+                reserved_size,
+            } => Ok(SpawnPayload::AndroidManagedSubspecies {
                 target_sdk_version: *target_sdk_version,
                 runtime_flags: *runtime_flags,
                 library_path: library_path.as_str(),
+                library_relro_path: library_relro_path.as_deref(),
                 library_dirs: library_dirs.as_str(),
                 permitted_library_paths: permitted_library_paths.as_str(),
                 shared: *shared,
@@ -696,6 +877,66 @@ impl SpawnPayloadParser {
                 preload_func: preload_func.as_deref(),
                 uid_gid_min: *uid_gid_min,
                 uid_gid_max: *uid_gid_max,
+                reserved_address: *reserved_address,
+                reserved_size: *reserved_size,
+            }),
+            #[cfg(all(target_os = "android", feature = "android-native"))]
+            SpawnPayloadParser::AndroidNative {
+                package,
+                start_seq,
+                target_sdk_version,
+                runtime_flags,
+                top_app,
+                instruction_set,
+                app_data_dir,
+                cgroup_uid,
+            } => Ok(SpawnPayload::AndroidNative {
+                package: package.as_str(),
+                start_seq: *start_seq,
+                target_sdk_version: *target_sdk_version,
+                runtime_flags: *runtime_flags,
+                top_app: *top_app,
+                instruction_set: instruction_set.as_deref(),
+                app_data_dir: app_data_dir.as_deref(),
+                cgroup_uid: *cgroup_uid,
+            }),
+            #[cfg(all(target_os = "android", feature = "android-native"))]
+            SpawnPayloadParser::AndroidNativeSubspecies {
+                target_sdk_version,
+                runtime_flags,
+                library_path,
+                library_relro_path,
+                library_dirs,
+                permitted_library_paths,
+                shared,
+                zip_path,
+                native_shared_lib_path,
+                preload_func,
+                uid_gid_min,
+                uid_gid_max,
+                reserved_address,
+                reserved_size,
+                instruction_set,
+                app_data_dir,
+                cgroup_uid,
+            } => Ok(SpawnPayload::AndroidNativeSubspecies {
+                target_sdk_version: *target_sdk_version,
+                runtime_flags: *runtime_flags,
+                library_path: library_path.as_str(),
+                library_relro_path: library_relro_path.as_deref(),
+                library_dirs: library_dirs.as_str(),
+                permitted_library_paths: permitted_library_paths.as_str(),
+                shared: *shared,
+                zip_path: zip_path.as_str(),
+                native_shared_lib_path: native_shared_lib_path.as_str(),
+                preload_func: preload_func.as_deref(),
+                uid_gid_min: *uid_gid_min,
+                uid_gid_max: *uid_gid_max,
+                reserved_address: *reserved_address,
+                reserved_size: *reserved_size,
+                instruction_set: instruction_set.as_deref(),
+                app_data_dir: app_data_dir.as_deref(),
+                cgroup_uid: *cgroup_uid,
             }),
             #[cfg(feature = "libapp")]
             SpawnPayloadParser::LibApp { path, args } => Ok(SpawnPayload::LibApp {
@@ -711,7 +952,7 @@ impl SpawnPayloadParser {
 trait ToPacked<'builder> {
     type PackedType: flatbuffers::Push;
     fn to_packed(&self, builder: &mut flatbuffers::FlatBufferBuilder<'builder>)
-        -> Self::PackedType;
+    -> Self::PackedType;
 }
 
 impl<'builder> ToPacked<'builder> for &String {

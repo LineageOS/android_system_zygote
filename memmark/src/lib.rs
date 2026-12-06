@@ -16,7 +16,7 @@
 //! A library Zygote "application" used to test memory interactions between the
 //! Zygote and its child processes.
 
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{CStr, c_char, c_int};
 
 /// Entry point for the MemMark Zygote LibApp.
 ///

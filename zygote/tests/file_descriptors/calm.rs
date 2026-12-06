@@ -22,15 +22,17 @@ use std::{fs::File, os::fd::AsRawFd};
 
 use rustix::fd::IntoRawFd;
 
+use zygote::{
+    assert_ok,
+    file_descriptors::{
+        self, Action, Context, FileDescriptorRegistry, ForkType, assert_fd_open_to,
+    },
+    species::link_library_and_extract_constructor,
+};
+use zygote_core::test;
 use zygote_sys::{
     self as sys,
     procfs::{assert_fd_closed, assert_single_threaded},
-};
-
-use zygote::{
-    assert_ok,
-    file_descriptors::{self, assert_fd_open_to, Action, FileDescriptorRegistry, ForkType},
-    test,
 };
 
 // Command-line arguments to ignore, because they are not supported by libtest-mimic.
@@ -44,7 +46,13 @@ fn test_file_descriptor_registry() -> Result<(), std::io::Error> {
          * Initialize registry
          */
 
-        let mut registry = FileDescriptorRegistry::new(&zygote::species::mock::Turtle).unwrap();
+        let paths = test::ZygoteBinaryPaths::new().unwrap();
+        // SAFETY: The build system is responsible for placing the Mock species' library in this location.
+        let turtle = unsafe {
+            link_library_and_extract_constructor(paths.libzygote_species_mock).unwrap()()
+        };
+
+        let mut registry = FileDescriptorRegistry::new(turtle).unwrap();
         assert_eq!(registry.size(), 3);
         assert_ok!(registry.audit());
 
@@ -91,7 +99,7 @@ fn test_file_descriptor_registry() -> Result<(), std::io::Error> {
         registry.register(abstract_socket_3.as_raw_fd(), Action::Ignore).unwrap();
 
         // Test automatic registration of new file descriptors.
-        registry.register_new().unwrap();
+        registry.register_new(Context::ServerNew).unwrap();
 
         /*
          * Test action handling

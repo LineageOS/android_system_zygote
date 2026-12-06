@@ -1,0 +1,7 @@
+{
+  "postsubmit": [
+    {
+      "name": "zygote_sys_unit_tests"
+    }
+  ]
+}

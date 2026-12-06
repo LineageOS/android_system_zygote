@@ -15,7 +15,7 @@
 
 //! Code for capturing the address of ARGV.
 
-use core::ffi::{c_char, c_int, CStr};
+use core::ffi::{CStr, c_char, c_int};
 use std::sync::Mutex;
 
 pub(crate) static ARG: Mutex<Option<ArgumentRegion>> = Mutex::new(None);
@@ -25,7 +25,6 @@ pub(crate) struct Argv0Ptr {
     pub(crate) argv0: *mut c_char,
 }
 
-#[allow(dead_code)]
 impl Argv0Ptr {
     /// # Safety
     /// Users must ensure that `argv0` is a valid unique pointer to "argv[0]" prepared by the C
@@ -52,6 +51,11 @@ unsafe impl Sync for Argv0Ptr {}
 pub(crate) struct ArgumentRegion {
     pub(crate) argv0: Argv0Ptr,
     pub(crate) capacity: usize,
+}
+
+/// Calculate the capacity of the argument region.
+fn calculate_capacity(first: *mut c_char, last: *mut c_char, last_len: usize) -> usize {
+    (last as usize + last_len) - first as usize
 }
 
 /// Store argument information.
@@ -81,7 +85,7 @@ pub(crate) unsafe extern "C" fn args_initializer(
     let last_arg_size = argv_last_cstr.count_bytes() + 1;
 
     // Assuming the arguments are placed into contiguous memory.
-    let capacity = argv_last_ptr as usize + last_arg_size - argv_first_ptr as usize;
+    let capacity = calculate_capacity(argv_first_ptr, argv_last_ptr, last_arg_size);
     assert!(capacity > 0);
 
     assert!(!argv_first_ptr.is_null());
@@ -91,4 +95,23 @@ pub(crate) unsafe extern "C" fn args_initializer(
 
     let mut arg = ARG.lock().unwrap();
     *arg = Some(ArgumentRegion { argv0: argv0_ptr, capacity });
+}
+
+#[cfg(test)]
+mod test {
+    use core::ffi::c_char;
+
+    #[test]
+    fn calculate_capacity() {
+        let base = 0x1000 as *mut c_char;
+        let last = 0x1010 as *mut c_char;
+        let len = 5;
+
+        // 0x1010 + 5 - 0x1000 = 0x15 = 21
+        assert_eq!(super::calculate_capacity(base, last, len), 21);
+
+        // Same pointer
+        assert_eq!(super::calculate_capacity(base, base, 1), 1);
+        assert_eq!(super::calculate_capacity(base, base, 10), 10);
+    }
 }

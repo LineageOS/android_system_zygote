@@ -16,12 +16,13 @@
 //! This module provides classes and functions for configuring a Zygote
 //! process.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use arrayvec::ArrayVec;
 use clap::Parser;
+use libloading::os::unix::Symbol;
 
-use crate::species::SpeciesRef;
+use crate::species::{self, SpeciesPtr};
 use zygote_core::{log_level_parser, trace_level_parser};
 use zygote_messages::SpawnParamsCommon;
 use zygote_sys::have_write_permissions;
@@ -69,10 +70,14 @@ pub struct Server {
     #[arg(long)]
     socket: Option<String>,
 
-    /// A runtime-defined reference to Species-specific behavior
-    /// implementations.
+    /// Path to a shared library that implements an
+    /// `extern "C" load_species() -> SpeciesPtr` function.
     #[arg(long)]
-    pub species: SpeciesRef,
+    species: PathBuf,
+
+    /// Cached references to the species library and constructor function.
+    #[arg(skip)]
+    species_constructor: std::sync::OnceLock<Result<Symbol<fn() -> SpeciesPtr>, species::Error>>,
 
     /*
      * Common Spawn Parameters
@@ -117,6 +122,21 @@ impl Server {
         }
     }
 
+    /// Fetch or load the species implementation from the specified dynamic library.
+    pub fn species(&self) -> Result<SpeciesPtr, species::Error> {
+        let library_info = self
+            .species_constructor
+            // SAFETY: The user is responsible for ensuring that this library path is valid.
+            .get_or_init(|| unsafe {
+                species::link_library_and_extract_constructor(&self.species)
+            });
+
+        match library_info {
+            Ok(constructor) => Ok(constructor()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
     /// A string representing a valid server socket FD or a location to bind a
     /// new socket.
     //
@@ -127,7 +147,7 @@ impl Server {
     pub(crate) fn socket(&self) -> String {
         self.socket
             .clone()
-            .or_else(|| self.species.get_socket_env_var(&self.name))
+            .or_else(|| self.species().ok()?.get_socket_env_var(&self.name))
             .unwrap_or_else(|| format!("{}/{}", self.get_socket_dir(), self.name))
     }
 
@@ -147,5 +167,74 @@ impl Server {
             secondary_groups: self.secondary_groups.iter().cloned().collect(),
             rlimits: ArrayVec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn server_to_spawn_params() {
+        let server = Server {
+            log_level: log::LevelFilter::Warn,
+            trace_level: tracing::level_filters::LevelFilter::INFO,
+            name: "test-zygote".to_string(),
+            preload_gid: Some(1000),
+            preload_libraries: vec!["libtest.so".to_string()],
+            preload_uid: Some(1000),
+            socket: None,
+            species: PathBuf::from("/path/to/species.so"),
+            species_constructor: std::sync::OnceLock::new(),
+            uid: Some(2000),
+            gid: Some(2000),
+            process_name: Some("test-process".to_string()),
+            priority_initial: Some(-10),
+            priority_final: Some(5),
+            secondary_groups: vec![1001, 1002],
+            arg_buf_padding: None,
+        };
+
+        let params = server.to_spawn_params();
+
+        assert_eq!(params.uid, Some(2000));
+        assert_eq!(params.gid, Some(2000));
+        assert_eq!(params.process_name, Some("test-process".to_string()));
+        assert_eq!(params.priority_initial, Some(-10));
+        assert_eq!(params.priority_final, Some(5));
+        assert_eq!(params.secondary_groups.len(), 2);
+        assert!(params.secondary_groups.contains(&1001));
+        assert!(params.secondary_groups.contains(&1002));
+    }
+
+    #[test]
+    fn server_to_spawn_params_empty() {
+        let server = Server {
+            log_level: log::LevelFilter::Warn,
+            trace_level: tracing::level_filters::LevelFilter::INFO,
+            name: "test-zygote".to_string(),
+            preload_gid: None,
+            preload_libraries: vec![],
+            preload_uid: None,
+            socket: None,
+            species: PathBuf::from("/path/to/species.so"),
+            species_constructor: std::sync::OnceLock::new(),
+            uid: None,
+            gid: None,
+            process_name: None,
+            priority_initial: None,
+            priority_final: None,
+            secondary_groups: vec![],
+            arg_buf_padding: None,
+        };
+
+        let params = server.to_spawn_params();
+
+        assert_eq!(params.uid, None);
+        assert_eq!(params.gid, None);
+        assert_eq!(params.process_name, None);
+        assert_eq!(params.priority_initial, None);
+        assert_eq!(params.priority_final, None);
+        assert!(params.secondary_groups.is_empty());
     }
 }

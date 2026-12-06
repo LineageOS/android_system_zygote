@@ -18,15 +18,15 @@ package {
     default_team: "trendy_team_system_performance",
 }
 
-rust_library {
-    name: "libzygote_sys",
-    crate_name: "zygote_sys",
+rust_defaults {
+    name: "libzygote_sys_defaults",
     defaults: ["zygote_defaults"],
     srcs: [
         "src/lib.rs",
     ],
     rustlibs: [
         "libarrayvec",
+        "libgoogletest_rust",
         "liblibc",
         "librand",
         "libstatic_assertions",
@@ -46,4 +46,23 @@ rust_library {
             ],
         },
     },
+}
+
+rust_library {
+    name: "libzygote_sys",
+    crate_name: "zygote_sys",
+    defaults: ["libzygote_sys_defaults"],
+}
+
+//
+// Tests
+//
+
+rust_test_host {
+    name: "zygote_sys_unit_tests",
+    defaults: ["libzygote_sys_defaults"],
+    rustlibs: [
+        "libzygote_core",
+    ],
+    test_suites: ["general-tests"],
 }

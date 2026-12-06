@@ -1,0 +1,7 @@
+{
+  "postsubmit": [
+    {
+      "name": "zygote_messages_unit_tests"
+    }
+  ]
+}

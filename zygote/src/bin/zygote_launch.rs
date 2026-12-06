@@ -19,11 +19,11 @@ use anyhow::Result;
 use arrayvec::ArrayVec;
 use clap::Parser;
 
-use zygote::species::ToSpecies;
+use zygote::species;
 use zygote_core::{init_reporting, log_level_parser, trace_level_parser};
 use zygote_messages::{
-    FromParcel, Message, SpawnParamsCommon, SpawnPayloadParser, ToParcel, TryToParcel,
-    MESSAGE_BUFFER_INIT,
+    FromParcel, MESSAGE_BUFFER_INIT, Message, SpawnParamsCommon, SpawnPayloadParser, ToParcel,
+    TryToParcel,
 };
 
 // The documentation string for this struct appears as the help message on the
@@ -43,6 +43,10 @@ pub struct Launch {
     /// Controls verbosity of tracing; defaults to Info; flag with no argument sets Trace
     #[arg(long, num_args(0..=1), default_value("3"), default_missing_value("5"), value_parser(trace_level_parser))]
     pub trace_level: tracing::level_filters::LevelFilter,
+
+    /// Path to a shared library that implements an
+    /// `extern "C" load_species() -> SpeciesPtr` function.
+    species: std::path::PathBuf,
 
     /// The species and species specific arguments
     #[command(subcommand)]
@@ -126,7 +130,10 @@ fn main() -> Result<()> {
 
     let spawn_message = Message::try_from_parcel(&message_buffer)?;
 
-    config.payload.to_species().gestate(
+    // SAFETY: The user is responsible for ensuring that this library path is valid.
+    let species = unsafe { species::link_library_and_extract_constructor(&config.species) }?();
+
+    species.gestate(
         spawn_message.get_spawn_params().unwrap(),
         spawn_message.get_spawn_payload().unwrap(),
     )

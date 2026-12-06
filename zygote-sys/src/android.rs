@@ -15,11 +15,11 @@
 
 //! This module provides safe wrappers around Android-specific functionality
 
-use core::ffi::{c_char, CStr};
+use core::ffi::{CStr, c_char};
 
 use processgroup::sched;
 
-use crate::{check_failure_with_void, Result};
+use crate::{Result, check_failure_with_void};
 
 /// A wrapper around [`inner::__android_log_close`]
 pub fn log_close() {

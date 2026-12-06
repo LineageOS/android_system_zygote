@@ -19,20 +19,20 @@ package {
 }
 
 genrule {
-    name: "statslog_native_zygote.rs",
+    name: "zygote_statslog.rs",
     tools: ["stats-log-api-gen"],
-    cmd: "$(location stats-log-api-gen) --module framework --rustHeaderCrate statslog_rust_header --rust $(genDir)/statslog_native_zygote.rs",
+    cmd: "$(location stats-log-api-gen) --module framework --rustHeaderCrate statslog_rust_header --rust $(genDir)/zygote_statslog.rs",
     out: [
-        "statslog_native_zygote.rs",
+        "zygote_statslog.rs",
     ],
 }
 
 rust_library {
-    name: "libstatslog_native_zygote_rust",
-    crate_name: "statslog_native_zygote",
+    name: "libzygote_statslog",
+    crate_name: "zygote_statslog",
     srcs: [
         "statslog_wrapper.rs",
-        ":statslog_native_zygote.rs",
+        ":zygote_statslog.rs",
     ],
     rustlibs: [
         "libstatslog_rust_header",
