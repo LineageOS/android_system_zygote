@@ -270,6 +270,21 @@ impl FileDescriptorInfo {
         })
     }
 
+    /// Check that both describe the same file in the same state, apart from the
+    /// file offset.
+    ///
+    /// The zygote and its children share the offset of inherited files.  On
+    /// older kernels writing a trace event to trace_marker advances it.
+    fn same_file_state(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        if let (Self::File { offset, .. }, Self::File { offset: other_offset, .. }) =
+            (self, &mut other)
+        {
+            *other_offset = *offset;
+        }
+        *self == other
+    }
+
     /// Get the socket name and parse it into either a Abstract or Bound
     /// SocketInfo struct.  The operation will fail if the provided fd is not
     /// a socket.
@@ -832,7 +847,8 @@ impl FileDescriptorRegistry {
     /// descriptors in the registry.  Return [`Err`] if:
     ///   * There are any files open that are not in the registry
     ///   * There are files descriptors in the registry that are no longer open
-    ///   * A file descriptor's saved state is not equal to the current state
+    ///   * A file descriptor's saved state, apart from the file offset, is not
+    ///     equal to the current state
     #[tracing::instrument(level = "trace", skip_all)]
     pub fn audit(&mut self) -> AuditResult<()> {
         debug_assert_single_threaded();
@@ -856,7 +872,7 @@ impl FileDescriptorRegistry {
                         .into());
                     }
                     let current_info = FileDescriptorInfo::try_from(open_fd)?;
-                    if entry.info != current_info {
+                    if !entry.info.same_file_state(&current_info) {
                         return Err(AuditErrorRepr::RegistryStateMismatch {
                             fd: entry.fd,
                             expected: Box::new(entry.info.clone()),
@@ -1128,13 +1144,35 @@ impl FileDescriptorRegistry {
 
 #[cfg(test)]
 mod test {
-    use std::{fs::File, os::fd::AsRawFd};
+    use std::{
+        fs::File,
+        io::{Seek, SeekFrom},
+        os::fd::AsRawFd,
+    };
 
     use zygote_sys::{self as sys, create_abstract_socket, create_bound_socket, AsCStr};
 
     use super::{FileDescriptorInfo, SocketAddress};
     use crate::test::manage_test;
     use zygote_sys::procfs::get_executable_path;
+
+    #[test]
+    fn test_same_file_state_ignores_offset() {
+        manage_test(|| {
+            let exec_path = get_executable_path().unwrap();
+            let mut file = File::open(&exec_path).unwrap();
+            let before = FileDescriptorInfo::try_from(file.as_raw_fd()).unwrap();
+
+            file.seek(SeekFrom::Start(1)).unwrap();
+            let after = FileDescriptorInfo::try_from(file.as_raw_fd()).unwrap();
+            assert_ne!(before, after);
+            assert!(before.same_file_state(&after));
+
+            let other_file = File::open("/dev/null").unwrap();
+            let other = FileDescriptorInfo::try_from(other_file.as_raw_fd()).unwrap();
+            assert!(!before.same_file_state(&other));
+        });
+    }
 
     #[test]
     #[rustfmt::skip]
